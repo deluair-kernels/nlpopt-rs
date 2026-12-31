@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default)]
 struct Ldl {
     a: Sparse,
+    pattern: Vec<(usize, usize)>,
     parent: Vec<usize>,
     mark: Vec<usize>,
     start: Vec<usize>,
@@ -21,6 +22,17 @@ struct Ldl {
 impl Ldl {
     fn symbolic(&mut self, n: usize) {
         self.a.sort_unstable_by_key(|&(i, j, _)| (j, i));
+        if self.d.len() == n
+            && self
+                .pattern
+                .iter()
+                .copied()
+                .eq(self.a.iter().map(|&(i, j, _)| (i, j)))
+        {
+            return;
+        }
+        self.pattern.clear();
+        self.pattern.extend(self.a.iter().map(|&(i, j, _)| (i, j)));
         self.parent.resize(n, n);
         self.parent.fill(n);
         self.mark.resize(n, n);
@@ -249,7 +261,7 @@ impl Point {
 fn fraction(s: &[f64], ds: &[f64], tau: f64) -> f64 {
     s.iter()
         .zip(ds)
-        .filter(|(a, b)| *a * *b < 0.)
+        .filter(|&(&a, &b)| (a < 0. && b > 0.) || (a > 0. && b < 0.))
         .fold(1f64, |t, (a, b)| t.min(-tau * a / b))
 }
 
@@ -285,7 +297,7 @@ fn restore(
     mu: f64,
     filter: &Filter,
     theta: f64,
-) -> bool {
+) -> Result<bool, Status> {
     let n = cur.x.len();
     let m = cur.c.len();
     let e = model.eq + model.fixed;
@@ -310,7 +322,7 @@ fn restore(
         }
     }
     if !kkt.factor(n, m) {
-        return false;
+        return Ok(false);
     }
     kkt.solve(b);
     let mut alpha = 1f64;
@@ -323,17 +335,21 @@ fn restore(
         for (j, x) in trial.x.iter_mut().enumerate() {
             *x = cur.x[j] + alpha * b[j];
         }
-        if trial.eval(model).is_ok() {
+        let eval = trial.eval(model);
+        if eval == Err(Status::InvalidInput) {
+            return Err(Status::InvalidInput);
+        }
+        if eval.is_ok() {
             trial.reset(e, base, (0.01 * theta / (1 + m) as f64).min(mu));
             let (t, f) = trial.merit(e, mu);
             if t < 0.99 * theta && violation(&trial.c, e) <= v && filter.allows(t, f) {
                 std::mem::swap(cur, trial);
-                return true;
+                return Ok(true);
             }
         }
         alpha *= 0.5;
     }
-    false
+    Ok(false)
 }
 
 pub(super) fn solve(
@@ -356,14 +372,27 @@ pub(super) fn solve(
         if lo[i] == hi[i] {
             continue;
         }
+        if lo[i].next_up() >= hi[i] {
+            return Solution {
+                x,
+                value: f64::NAN,
+                iterations: 0,
+                status: Status::InvalidInput,
+                residual: f64::INFINITY,
+            };
+        }
         let gap = 0.01 * (hi[i] - lo[i]);
         if lo[i].is_finite() {
             bounds.push((i, lo[i], 1.));
-            x[i] = x[i].max(lo[i] + gap.min(0.01 * lo[i].abs().max(1.)));
+            x[i] = x[i]
+                .max(lo[i] + gap.min(0.01 * lo[i].abs().max(1.)))
+                .max(lo[i].next_up());
         }
         if hi[i].is_finite() {
             bounds.push((i, hi[i], -1.));
-            x[i] = x[i].min(hi[i] - gap.min(0.01 * hi[i].abs().max(1.)));
+            x[i] = x[i]
+                .min(hi[i] - gap.min(0.01 * hi[i].abs().max(1.)))
+                .min(hi[i].next_down());
         }
     }
     let m = eq + ineq + bounds.len();
@@ -456,21 +485,30 @@ pub(super) fn solve(
             std::mem::swap(i, j);
         }
         for &(i, j, a) in &cur.j {
-            kkt.a.push((j, n + i, a));
+            if i < base {
+                kkt.a.push((j, n + i, a));
+            }
         }
         // Eliminate ds using J dx - ds = s - c. Inequality multipliers
         // are negative, so S / lambda contributes a negative dual block.
         for v in &mut b[..n] {
             *v = -*v;
         }
-        for i in 0..m {
+        for i in 0..base {
             b[n + i] = -cur.c[i];
             if i >= e {
                 kkt.a.push((n + i, n + i, cur.s[i] / lambda[i]));
                 b[n + i] -= mu / lambda[i];
             }
         }
-        if !kkt.factor(n, m) {
+        // Each nonfixed bound has one Jacobian entry (+1 or -1).
+        // Eliminate its multiplier first to avoid fill between bound rows.
+        for (k, &(j, _, a)) in model.bounds.iter().enumerate().skip(fixed) {
+            let i = model.raw + k;
+            kkt.a.push((j, j, -lambda[i] / cur.s[i]));
+            b[j] += a * (lambda[i] * cur.c[i] + mu) / cur.s[i];
+        }
+        if !kkt.factor(n, base) {
             finish!(Status::Stalled);
         }
         let tau = (1. - mu).clamp(0.99, 0.999999);
@@ -478,7 +516,11 @@ pub(super) fn solve(
         // On a rejected full trial solve the same KKT system with the
         // nonlinear constraint remainder added to the primal residual.
         for correction in 0..=2 {
-            kkt.refined_solve(&b, &mut step);
+            kkt.refined_solve(&b[..n + base], &mut step[..n + base]);
+            for (k, &(j, _, a)) in model.bounds.iter().enumerate().skip(fixed) {
+                let i = model.raw + k;
+                step[n + i] = -(mu + lambda[i] * (cur.c[i] + a * step[j])) / cur.s[i];
+            }
             if step.iter().any(|v| !v.is_finite()) {
                 break;
             }
@@ -497,7 +539,13 @@ pub(super) fn solve(
                 for ((s, y), d) in trial.s[e..].iter_mut().zip(&cur.s[e..]).zip(&ds[e..]) {
                     *s = y + alpha * d;
                 }
-                if trial.s[e..].iter().all(|&v| v > 0.) && trial.eval(&model).is_ok() {
+                let valid = trial.s[e..].iter().all(|&v| v > 0. && v.is_finite())
+                    && match trial.eval(&model) {
+                        Ok(()) => true,
+                        Err(Status::InvalidInput) => finish!(Status::InvalidInput),
+                        Err(_) => false,
+                    };
+                if valid {
                     let (t, f) = trial.merit(e, mu);
                     let switching = theta <= small
                         && slope < 0.
@@ -550,12 +598,15 @@ pub(super) fn solve(
             }
         }
         if !accepted {
-            if theta <= o.tol
-                || !restore(
-                    &model, &mut cur, &mut trial, &mut kkt, &mut b, mu, &filter, theta,
-                )
-            {
+            if theta <= o.tol {
                 finish!(Status::Stalled);
+            }
+            match restore(
+                &model, &mut cur, &mut trial, &mut kkt, &mut b, mu, &filter, theta,
+            ) {
+                Err(status) => finish!(status),
+                Ok(false) => finish!(Status::Stalled),
+                Ok(true) => {}
             }
             lambda[..e].fill(0.);
             for (l, s) in lambda[e..].iter_mut().zip(&cur.s[e..]) {
@@ -725,7 +776,8 @@ mod tests {
             0.1,
             &Filter::default(),
             theta
-        ));
+        )
+        .unwrap());
         assert!(violation(&cur.c, 1) < initial);
     }
 }

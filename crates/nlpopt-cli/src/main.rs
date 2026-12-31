@@ -1,3 +1,4 @@
+mod fit;
 use nlpopt_core::{minimize, Method, Options, Problem, Sparse, Status};
 
 struct Rosenbrock {
@@ -30,18 +31,41 @@ impl Problem for Rosenbrock {
     }
 }
 fn usage() -> ! {
-    eprintln!("usage: nlpopt <ip|slsqp|lbfgsb|trust> [x0 y0]\nRosenbrock with unit disk (ip/slsqp), x <= 0.8 (lbfgsb), or unconstrained (trust)");
+    eprintln!("usage: nlpopt variance FILE RETURN DATE\n       nlpopt fit METHOD FILE TARGET X1,X2,... [SE]\n       nlpopt <ip|slsqp|lbfgsb|trust> [x0 y0]\nRosenbrock with unit disk (ip/slsqp), x <= 0.8 (lbfgsb), or unconstrained (trust)");
     std::process::exit(2)
+}
+fn report(result: Result<serde_json::Value, Box<dyn std::error::Error>>) {
+    match result {
+        Ok(value) => println!("{value}"),
+        Err(e) => {
+            eprintln!("nlpopt: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let method = match args.first().map(String::as_str) {
+    if let [command, path, series, date] = args.as_slice() {
+        if command == "variance" {
+            report(fit::variance(path, series, date));
+            return;
+        }
+    }
+    let fit = args.first().is_some_and(|v| v == "fit");
+    let method = match args.get(usize::from(fit)).map(String::as_str) {
         Some("ip") => Method::InteriorPoint,
         Some("lbfgsb") => Method::Lbfgsb,
         Some("slsqp") => Method::Slsqp,
         Some("trust") => Method::TrustRegion,
         _ => usage(),
     };
+    if fit {
+        if !(5..=6).contains(&args.len()) {
+            usage();
+        }
+        report(fit::run(&args[2..], method));
+        return;
+    }
     let start = match args.len() {
         1 => vec![0., 0.],
         3 => args[1..]
@@ -63,7 +87,10 @@ fn main() {
         start,
         &[f64::NEG_INFINITY; 2],
         &upper,
-        Options::default(),
+        Options {
+            tol: 1e-11,
+            ..Options::default()
+        },
     );
     println!(
         "{:?} {} {} {} {} {}",

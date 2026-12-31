@@ -16,6 +16,7 @@ pub struct CgWorkspace {
     hd: Vec<f64>,
 }
 impl CgWorkspace {
+    /// Reserve space for solves of up to n coordinates.
     pub fn new(n: usize) -> Self {
         Self {
             r: vec![0.; n],
@@ -34,6 +35,8 @@ impl CgWorkspace {
         mut multiply: impl FnMut(&[f64], &mut [f64]),
     ) -> CgStop {
         let Self { r, d, hd } = self;
+        let n = g.len();
+        let (r, d, hd) = (&mut r[..n], &mut d[..n], &mut hd[..n]);
         assert_eq!(s.len(), g.len());
         assert!(radius > 0. && radius.is_finite() && tolerance >= 0. && tolerance.is_finite());
         s.fill(0.);
@@ -50,24 +53,52 @@ impl CgWorkspace {
         }
         for _ in 0..g.len() {
             multiply(d, hd);
-            let mut curvature = 0.;
-            let mut dd = 0.;
-            let mut sd = 0.;
-            let mut ss = 0.;
-            for ((&si, &di), &hi) in s.iter().zip(d.iter()).zip(hd.iter()) {
-                curvature += di * hi;
-                dd += di * di;
-                sd += si * di;
-                ss += si * si;
+            // Independent partial sums allow SIMD without reassociating a
+            // scalar floating-point reduction or enabling fast math.
+            let mut curvature = [0.; 8];
+            let mut dd = [0.; 8];
+            let mut sd = [0.; 8];
+            let mut ss = [0.; 8];
+            let n = s.len();
+            let whole = n / 8 * 8;
+            for ((x, p), hp) in s
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(d.as_chunks::<8>().0.iter())
+                .zip(hd.as_chunks::<8>().0.iter())
+            {
+                for k in 0..8 {
+                    curvature[k] += p[k] * hp[k];
+                    dd[k] += p[k] * p[k];
+                    sd[k] += x[k] * p[k];
+                    ss[k] += x[k] * x[k];
+                }
             }
-            if !curvature.is_finite() {
+            for i in whole..n {
+                curvature[0] += d[i] * hd[i];
+                dd[0] += d[i] * d[i];
+                sd[0] += s[i] * d[i];
+                ss[0] += s[i] * s[i];
+            }
+            let [curvature, dd, sd, ss] = [curvature, dd, sd, ss].map(|a| a.iter().sum::<f64>());
+            if !curvature.is_finite()
+                || !dd.is_finite()
+                || !sd.is_finite()
+                || !ss.is_finite()
+                || dd == 0.
+            {
                 return CgStop::NonFinite;
             }
             let gap = (radius * radius - ss).max(0.);
             let alpha = rr / curvature;
             if curvature <= 0. || alpha * (2. * sd + alpha * dd) >= gap {
-                let root = (sd * sd + dd * gap).sqrt();
-                let tau = if sd > 0. {
+                let root = sd.hypot(dd.sqrt() * gap.sqrt());
+                // Compare both intersections for a concave line model.
+                // Its derivative at their midpoint is -rr - curvature*sd/dd.
+                let tau = if curvature < 0. && -(curvature / dd) * sd > rr {
+                    -(root + sd) / dd
+                } else if sd > 0. {
                     gap / (root + sd)
                 } else {
                     (root - sd) / dd
@@ -84,13 +115,27 @@ impl CgWorkspace {
                     CgStop::Boundary
                 };
             }
-            let mut next = 0.;
-            for (((si, di), ri), hi) in s.iter_mut().zip(d.iter()).zip(r.iter_mut()).zip(hd.iter())
+            let mut squares = [0.; 8];
+            for (((x, p), res), hp) in s
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(d.as_chunks::<8>().0.iter())
+                .zip(r.as_chunks_mut::<8>().0.iter_mut())
+                .zip(hd.as_chunks::<8>().0.iter())
             {
-                *si += alpha * di;
-                *ri += alpha * hi;
-                next += *ri * *ri;
+                for k in 0..8 {
+                    x[k] += alpha * p[k];
+                    res[k] += alpha * hp[k];
+                    squares[k] += res[k] * res[k];
+                }
             }
+            for i in whole..n {
+                s[i] += alpha * d[i];
+                r[i] += alpha * hd[i];
+                squares[0] += r[i] * r[i];
+            }
+            let next = squares.iter().sum::<f64>();
             if !next.is_finite() {
                 return CgStop::NonFinite;
             }
@@ -124,6 +169,7 @@ pub(super) fn solve(p: &dyn Problem, mut x: Vec<f64>, o: Options) -> Solution {
     let mut gt = vec![0.; n];
     let mut step = vec![0.; n];
     let mut h = Sparse::new();
+    let mut refresh = true;
     let mut value = p.objective(&x, &mut g);
     let mut iterations = 0;
     let status = loop {
@@ -136,15 +182,18 @@ pub(super) fn solve(p: &dyn Problem, mut x: Vec<f64>, o: Options) -> Solution {
         if iterations >= o.max_iter {
             break Status::MaxIterations;
         }
-        h.clear();
-        if !p.hessian(&x, &[], &mut h) {
-            break Status::MissingHessian;
-        }
-        if h.iter().any(|&(i, j, _)| i >= n || j > i) {
-            break Status::InvalidInput;
-        }
-        if h.iter().any(|a| !a.2.is_finite()) {
-            break Status::NonFinite;
+        if refresh {
+            h.clear();
+            if !p.hessian(&x, &[], &mut h) {
+                break Status::MissingHessian;
+            }
+            if h.iter().any(|&(i, j, _)| i >= n || j > i) {
+                break Status::InvalidInput;
+            }
+            if h.iter().any(|a| !a.2.is_finite()) {
+                break Status::NonFinite;
+            }
+            refresh = false;
         }
         let norm = dot(&g, &g).sqrt();
         if !norm.is_finite() {
@@ -176,9 +225,25 @@ pub(super) fn solve(p: &dyn Problem, mut x: Vec<f64>, o: Options) -> Solution {
         }
         iterations += 1;
         gt.fill(f64::NAN);
-        let ft = p.objective(&trial, &mut gt);
+        let ft = if trial.iter().all(|v| v.is_finite()) {
+            p.objective(&trial, &mut gt)
+        } else {
+            f64::INFINITY
+        };
         let rho = if ft.is_finite() && gt.iter().all(|a| a.is_finite()) {
-            (value - ft) / pred
+            // Near a minimizer the objective difference can round to zero
+            // before the gradient converges. Require independent descent
+            // in stationarity and a completed interior Newton step.
+            let noise = 64. * f64::EPSILON * value.abs();
+            if stop == CgStop::Residual
+                && pred <= noise
+                && (value - ft).abs() <= noise
+                && inf(&gt) < 0.5 * inf(&g)
+            {
+                1.
+            } else {
+                (value - ft) / pred
+            }
         } else {
             f64::NEG_INFINITY
         };
@@ -194,6 +259,7 @@ pub(super) fn solve(p: &dyn Problem, mut x: Vec<f64>, o: Options) -> Solution {
             std::mem::swap(&mut x, &mut trial);
             std::mem::swap(&mut g, &mut gt);
             value = ft;
+            refresh = true;
         }
     };
     Solution {

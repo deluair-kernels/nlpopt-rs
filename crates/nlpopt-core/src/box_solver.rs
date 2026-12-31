@@ -71,12 +71,16 @@ impl Model {
         }
         self.used += 2;
         for i in b..self.used {
-            for j in 0..=i {
+            for j in 0..b {
                 let v = dot(&self.columns[i], &self.columns[j]);
                 self.gram[i * stride + j] = v;
                 self.gram[j * stride + i] = v;
             }
         }
+        self.gram[b * stride + b] = yy;
+        self.gram[b * stride + b + 1] = ys;
+        self.gram[(b + 1) * stride + b] = ys;
+        self.gram[(b + 1) * stride + b + 1] = ss;
         self.theta = yy / ys;
     }
 
@@ -116,6 +120,12 @@ impl Model {
     ) -> bool {
         let n = x.len();
         let d = self.used;
+        if d == 0 {
+            for i in 0..n {
+                step[i] = (-g[i]).clamp(lo[i] - x[i], hi[i] - x[i]);
+            }
+            return true;
+        }
         let theta = self.theta;
         if !self.assemble() {
             return false;
@@ -139,12 +149,6 @@ impl Model {
                     self.breaks.push((t, i))
                 }
             }
-        }
-        if d == 0 {
-            for i in 0..n {
-                step[i] = self.path[i].clamp(lo[i] - x[i], hi[i] - x[i]);
-            }
-            return true;
         }
         self.breaks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         for j in 0..d {
@@ -376,6 +380,9 @@ pub(super) fn solve(
                 let mut a = 0.;
                 let mut b = f64::INFINITY;
                 let mut t = cap.min(1.);
+                if model.used == 0 && cap > 1. {
+                    t = t.min(inf(&step).recip());
+                }
                 // Bracket the weak Wolfe conditions, accepting Armijo alone
                 // at the last feasible point on the ray.
                 for _ in 0..60 {

@@ -311,15 +311,18 @@ impl Model {
         for i in 0..count {
             let row = &mut p.rows[i * w..(i + 1) * w];
             forward(&self.l, row);
-            let norm = dot(row, row).sqrt();
+            let norm = row.iter().fold(0.0_f64, |acc, &v| acc.hypot(v));
             if !norm.is_finite() {
                 return false;
             }
             let scale = if norm > 0. { norm.recip() } else { 1. };
-            p.offset[i] = (p.offset[i] - dot(row, &self.shift)) * scale;
             p.scale[i] = scale;
-            for v in row {
+            for v in row.iter_mut() {
                 *v *= scale;
+            }
+            p.offset[i] = p.offset[i] * scale - dot(row, &self.shift);
+            if !p.offset[i].is_finite() {
+                return false;
             }
         }
         if !p.project(count, me, tol) {
@@ -445,8 +448,7 @@ pub(super) fn solve(
             }
             residual = 0.;
             for j in 0..n {
-                residual =
-                    residual.max((x[j] - (x[j] - model.change[j]).clamp(lo[j], hi[j])).abs());
+                residual = residual.max(model.change[j].clamp(x[j] - hi[j], x[j] - lo[j]).abs());
             }
             for (i, w) in weights.iter_mut().enumerate() {
                 let l = model.projection.lambda[i].abs();
