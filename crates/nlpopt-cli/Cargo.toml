@@ -1,0 +1,13 @@
+[package]
+name = "nlpopt-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/nlpopt-rs"
+
+[dependencies]
+nlpopt-core = { path = "../nlpopt-core" }
+
+[[bin]]
+name = "nlpopt"
+path = "src/main.rs"
